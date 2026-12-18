@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Privacy Policy — Veli</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      max-width: 680px;
+      margin: 40px auto;
+      padding: 0 20px 60px;
+      line-height: 1.65;
+      color: #14171f;
+      background: #faf9f6;
+    }
+    h1 { font-size: 26px; margin-bottom: 6px; }
+    h2 { font-size: 17px; margin-top: 28px; }
+    p, li { color: #3d4350; font-size: 15px; }
+    a { color: #d94e28; }
+    .meta { color: #6e7482; font-size: 13px; margin-bottom: 24px; }
+  </style>
+</head>
+<body>
+  <h1>Veli Privacy Policy</h1>
+  <div class="meta">Last updated: December 18, 2026</div>
+
+  <p><strong>Veli</strong> is a client-side volleyball player ranking web app. We do not operate a backend server, we do not run ads or tracking analytics, and we never collect or sell your data.</p>
+
+  <h2>1. How Your Data Is Stored</h2>
+  <ul>
+    <li><strong>Local Mode:</strong> Rankings are saved only in your browser's <code>localStorage</code>.</li>
+    <li><strong>Google Sheets Mode (optional):</strong> When you choose to connect Google Drive, Veli requests only the narrow <code>drive.file</code> permission so it can create a Veli spreadsheet or read/write the specific Google Sheet you choose in Google's File Picker.</li>
+  </ul>
+
+  <h2>2. Google User Data Usage</h2>
+  <p>Veli runs entirely in your browser. Your Google OAuth access token is kept only in browser memory for your current session and communicates directly between your browser and Google's APIs (<code>sheets.googleapis.com</code> and <code>www.googleapis.com/drive/v3</code>). Your data is never sent to any third-party server.</p>
+
+  <h2>3. Sharing &amp; Deletion</h2>
+  <p>You control who can view or edit your spreadsheet directly through Google Sheets' built-in Share settings. You can revoke Veli's access at any time from your <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">Google Account Permissions</a> page, and delete your spreadsheet directly from Google Drive.</p>
+
+  <p style="margin-top:32px;"><a href="/">← Back to Veli</a></p>
+</body>
+</html>

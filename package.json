@@ -1,0 +1,16 @@
+{
+  "name": "veli",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Veli — Beli-style volleyball player rankings backed by your own Google Sheet",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 4173"
+  },
+  "devDependencies": {
+    "typescript": "~5.8.3",
+    "vite": "^6.3.5"
+  }
+}
