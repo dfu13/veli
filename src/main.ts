@@ -17,6 +17,12 @@ import {
   signOutGoogle,
 } from './googleSheets';
 import {
+  computeOptimalLineups,
+  type CourtSlot,
+  type LineupRecommendation,
+  type LineupRole,
+} from './lineups';
+import {
   addHistory,
   computeAllStats,
   computeDimensionStats,
@@ -71,7 +77,7 @@ interface RankSession {
 let state: VeliState = loadLocalState();
 
 const ui: {
-  view: 'rankings' | 'duel' | 'activity';
+  view: 'rankings' | 'lineups' | 'duel' | 'activity';
   dimension: 'overall' | DimensionKey;
   search: string;
   tier: 'ALL' | TierKey;
@@ -79,6 +85,7 @@ const ui: {
   duelStreak: number;
   currentDuel: DuelPair | null;
   lastDuelKey: string | null;
+  lineupSelectedIds: string[];
 } = {
   view: 'rankings',
   dimension: 'overall',
@@ -88,6 +95,7 @@ const ui: {
   duelStreak: 0,
   currentDuel: null,
   lastDuelKey: null,
+  lineupSelectedIds: [],
 };
 
 const cloud: {
@@ -455,6 +463,7 @@ function mountApp(): void {
 
         <nav class="nav-tabs" role="tablist" aria-label="Main sections">
           <button role="tab" aria-selected="true" data-view="rankings" class="nav-tab">Rankings</button>
+          <button role="tab" aria-selected="false" data-view="lineups" class="nav-tab">Lineups</button>
           <button role="tab" aria-selected="false" data-view="duel" class="nav-tab">Quick Duel</button>
           <button role="tab" aria-selected="false" data-view="activity" class="nav-tab">Activity</button>
         </nav>
@@ -495,7 +504,23 @@ function mountApp(): void {
           <div id="rankings-list" class="stack-md"></div>
         </section>
 
-        <!-- VIEW 2: QUICK DUEL -->
+        <!-- VIEW 2: LINEUPS -->
+        <section id="view-lineups" class="hidden stack-md">
+          <div class="card card-pad-lg stack-sm">
+            <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+              <div>
+                <h2 style="margin:0;font-size:16px;font-weight:800;">Lineup Builder</h2>
+                <p id="lineup-selected-count" class="helper-text tabular" style="margin:2px 0 0;">0 selected (pick 6 or 7)</p>
+              </div>
+              <button id="btn-clear-lineup" type="button" class="btn btn-ghost btn-sm hidden">Clear</button>
+            </div>
+            <div id="lineup-picker"></div>
+          </div>
+
+          <div id="lineup-results"></div>
+        </section>
+
+        <!-- VIEW 3: QUICK DUEL -->
         <section id="view-duel" class="hidden">
           <div class="card card-pad-lg stack-md">
             <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
@@ -715,6 +740,7 @@ function renderAll(): void {
   renderSyncBar();
   renderDimensionPills();
   if (ui.view === 'rankings') renderRankings(stats);
+  if (ui.view === 'lineups') renderLineups(stats);
   if (ui.view === 'duel') renderDuel(stats);
   if (ui.view === 'activity') renderActivity();
 }
@@ -1480,6 +1506,7 @@ function openPlayerModal(playerId: string): void {
   body.querySelector('#btn-delete-player')?.addEventListener('click', () => {
     for (const d of DIM_ORDER) removePlayerFromDimension(state, playerId, d);
     delete state.players[playerId];
+    ui.lineupSelectedIds = ui.lineupSelectedIds.filter((id) => id !== playerId);
     addHistory(state, `Removed ${p.name}`, 'overall', playerId);
     persistState();
     closePlayerModal();
@@ -1490,6 +1517,275 @@ function openPlayerModal(playerId: string): void {
 
 function closePlayerModal(): void {
   document.getElementById('modal-player')!.classList.add('hidden');
+}
+
+/* ============================================================
+   RENDER: LINEUPS (6 OR 7 PLAYER OPTIMIZER)
+============================================================ */
+function roleTagClass(role: LineupRole): string {
+  if (role === 'Set') return 'role-set';
+  if (role === 'OH1' || role === 'OH2') return 'role-oh';
+  if (role === 'M1' || role === 'M2') return 'role-mid';
+  if (role === 'Oppo') return 'role-oppo';
+  return 'role-flex';
+}
+
+function roleLabel(role: LineupRole): string {
+  if (role === 'OH1' || role === 'OH2') return 'Outside';
+  if (role === 'M1' || role === 'M2') return 'Middle';
+  return role;
+}
+
+function firstName(fullName: string): string {
+  return fullName.trim().split(/\s+/)[0] || fullName;
+}
+
+function renderCourtCell(slot: CourtSlot, zoneLabel: string): string {
+  return `
+    <div class="court-cell">
+      <span class="court-zone">${esc(zoneLabel)}</span>
+      <span class="role-tag ${roleTagClass(slot.role)}">${esc(roleLabel(slot.role))}</span>
+      <span class="court-player truncate" title="${esc(slot.player.name)}">${esc(firstName(slot.player.name))}</span>
+    </div>
+  `;
+}
+
+function renderRecommendationCard(
+  title: string,
+  badgeClass: string,
+  badgeText: string,
+  rec: LineupRecommendation,
+  playerCount: 6 | 7,
+): string {
+  const n = rec.slots.length;
+  const totalSubRots = n * 2;
+
+  // Rotated serving order starting from Zone 1 (Server)
+  const rotatedOrder = Array.from({ length: n }, (_, i) => rec.slots[(rec.startOffset + i) % n]);
+  const orderText = rotatedOrder
+    .map((s, idx) => {
+      const prefix = idx === 0 ? 'Serve: ' : idx === 6 ? 'Bench: ' : '';
+      return `${prefix}${firstName(s.player.name)} (${roleLabel(s.role)})`;
+    })
+    .join(' → ');
+
+  const weakCheckHtml =
+    rec.receiveAdjWeakCount === 0
+      ? `<span class="dim-badge tier-good-bg tier-good-text">Weak receivers separated</span>`
+      : `<span class="dim-badge tier-okay-bg tier-okay-text">${rec.receiveAdjWeakCount} rot with adjacent weak receivers</span>`;
+
+  const rotRowsHtml = rec.rotations
+    .map((rot) => {
+      const recNames = rot.receivers
+        .map((s) => {
+          const mark = rot.pulledBack && rot.pulledBack.player.id === s.player.id ? '↓' : '';
+          return `${esc(firstName(s.player.name))}${mark}`;
+        })
+        .join(' · ');
+
+      const hitNames = rot.attackers.length
+        ? rot.attackers.map((s) => esc(firstName(s.player.name))).join(', ')
+        : '—';
+      const setterNote = rot.activeSetter ? `× ${esc(firstName(rot.activeSetter.player.name))}` : 'no setter';
+
+      const phaseCls = rot.phase === 'Receive' ? 'rot-phase-rec' : 'rot-phase-srv';
+      const phaseShort = rot.phase === 'Receive' ? 'Rec' : 'Srv';
+      const adjFlag = rot.hasAdjacentWeakReceivers && rot.phase === 'Receive' ? ' ⚠' : '';
+
+      return `
+        <tr>
+          <td class="tabular" style="white-space:nowrap;">
+            <strong>R${rot.rotationNumber}</strong> <span class="rot-phase ${phaseCls}">${phaseShort}</span>
+          </td>
+          <td>${recNames}${adjFlag}</td>
+          <td>${hitNames} <span class="helper-text">${setterNote}</span></td>
+          <td class="tabular" style="font-weight:700;">${rot.passingScore.toFixed(1)}</td>
+          <td class="tabular" style="font-weight:700;">${rot.hittingScore.toFixed(1)}</td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="card card-pad-lg stack-md">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="dim-badge ${badgeClass}">${esc(badgeText)}</span>
+          <h3 style="margin:0;font-size:15px;font-weight:800;">${esc(title)}</h3>
+        </div>
+        ${weakCheckHtml}
+      </div>
+
+      <div class="lineup-metrics">
+        <div class="metric-box">
+          <div class="metric-lbl">Avg Passing (${totalSubRots} rots)</div>
+          <div class="metric-val tabular">${rec.avgPassing.toFixed(2)}</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-lbl">Avg Hitting (${totalSubRots} rots)</div>
+          <div class="metric-val tabular">${rec.avgHitting.toFixed(2)}</div>
+        </div>
+      </div>
+
+      <div class="court-box">
+        <div class="court-net">Net · Starting Formation (R1)</div>
+        <div class="court-row">
+          ${renderCourtCell(rec.startingFrontRow[0], 'FL · Z4')}
+          ${renderCourtCell(rec.startingFrontRow[1], 'FM · Z3')}
+          ${renderCourtCell(rec.startingFrontRow[2], 'FR · Z2')}
+        </div>
+        <div class="court-row">
+          ${renderCourtCell(rec.startingBackRow[0], 'BL · Z5')}
+          ${renderCourtCell(rec.startingBackRow[1], 'BM · Z6')}
+          ${renderCourtCell(rec.startingBackRow[2], 'Server · Z1')}
+        </div>
+        ${
+          rec.startingBench
+            ? `
+          <div class="court-bench">
+            <span class="helper-text">Starting Bench (subs into Z6)</span>
+            <span style="display:inline-flex;align-items:center;gap:6px;font-weight:700;">
+              <span class="role-tag ${roleTagClass(rec.startingBench.role)}">${esc(roleLabel(rec.startingBench.role))}</span>
+              <span>${esc(rec.startingBench.player.name)}</span>
+            </span>
+          </div>
+        `
+            : ''
+        }
+      </div>
+
+      <div class="helper-text" style="line-height:1.5;">
+        <strong style="color:var(--text);">Order (${playerCount}):</strong> ${esc(orderText)}
+      </div>
+
+      <details class="rot-details">
+        <summary>View all ${totalSubRots} serve &amp; receive rotations (weakest last)</summary>
+        <div class="rot-table-wrap">
+          <table class="rot-table">
+            <thead>
+              <tr>
+                <th>Rot</th>
+                <th>Back Line (↓ pulled back)</th>
+                <th>Front Hitters</th>
+                <th>Pass</th>
+                <th>Hit</th>
+              </tr>
+            </thead>
+            <tbody>${rotRowsHtml}</tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+  `;
+}
+
+function renderLineups(stats: AllStats): void {
+  const pickerEl = document.getElementById('lineup-picker')!;
+  const resultsEl = document.getElementById('lineup-results')!;
+  const countEl = document.getElementById('lineup-selected-count')!;
+  const clearBtn = document.getElementById('btn-clear-lineup') as HTMLButtonElement;
+
+  // Prune any player IDs that no longer exist
+  ui.lineupSelectedIds = ui.lineupSelectedIds.filter((id) => Boolean(state.players[id]));
+  const selectedSet = new Set(ui.lineupSelectedIds);
+
+  const allPlayers = stats.overallList;
+  const selCount = ui.lineupSelectedIds.length;
+  countEl.textContent = `${selCount} selected (pick 6 or 7)`;
+  clearBtn.classList.toggle('hidden', selCount === 0);
+
+  if (allPlayers.length < 6) {
+    pickerEl.innerHTML = `
+      <div class="empty-box" style="padding:20px 10px;">
+        <div class="empty-title">Need at least 6 players</div>
+        <p class="empty-sub">You currently have ${allPlayers.length} player${allPlayers.length === 1 ? '' : 's'}. Add at least 6 players to generate starting lineups.</p>
+      </div>
+    `;
+    resultsEl.innerHTML = '';
+    return;
+  }
+
+  pickerEl.innerHTML = `
+    <div class="lineup-picker-grid">
+      ${allPlayers
+        .map((item) => {
+          const p = item.player;
+          const isSel = selectedSet.has(p.id);
+          const hasSet = Boolean(item.dims.setting);
+          const hasBlk = Boolean(item.dims.blocking);
+          const passTxt = item.dims.passing ? formatScore(item.dims.passing.score) : '—';
+          const hitTxt = item.dims.hitting ? formatScore(item.dims.hitting.score) : '—';
+          const badges = [
+            hasSet ? `<span style="color:var(--dim-setting);font-weight:700;">Set</span>` : '',
+            hasBlk ? `<span style="color:var(--dim-blocking);font-weight:700;">Blk</span>` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ');
+
+          return `
+            <button type="button" data-toggle-lineup="${esc(p.id)}" class="picker-chip ${isSel ? 'selected' : ''}" aria-pressed="${isSel}">
+              <span class="picker-check" aria-hidden="true">
+                ${isSel ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>` : ''}
+              </span>
+              <div style="min-width:0;flex:1;">
+                <div class="truncate" style="font-size:13px;font-weight:700;">${esc(p.name)}</div>
+                <div class="picker-meta tabular">
+                  <span>P ${passTxt}</span>
+                  <span>·</span>
+                  <span>H ${hitTxt}</span>
+                  ${badges ? `<span>·</span>${badges}` : ''}
+                </div>
+              </div>
+            </button>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
+
+  pickerEl.querySelectorAll<HTMLButtonElement>('[data-toggle-lineup]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.toggleLineup!;
+      if (selectedSet.has(id)) {
+        ui.lineupSelectedIds = ui.lineupSelectedIds.filter((x) => x !== id);
+      } else {
+        if (ui.lineupSelectedIds.length >= 7) {
+          showToast('Max 7 players selected — uncheck someone first');
+          return;
+        }
+        ui.lineupSelectedIds.push(id);
+      }
+      renderLineups(computeAllStats(state));
+    });
+  });
+
+  if (selCount < 6) {
+    const need = 6 - selCount;
+    resultsEl.innerHTML = `
+      <div class="card empty-box helper-text">
+        Select ${need} more player${need === 1 ? '' : 's'} (6 or 7 total) to compute the optimal Passing &amp; Hitting starting lineups.
+      </div>
+    `;
+    return;
+  }
+
+  const analysis = computeOptimalLineups(state, ui.lineupSelectedIds);
+  if (!analysis.ok) {
+    resultsEl.innerHTML = `
+      <div class="card card-pad-lg">
+        <div style="font-weight:700;font-size:14px;color:var(--bad);margin-bottom:4px;">Cannot form a valid lineup</div>
+        <div class="helper-text">${esc(analysis.reason)}</div>
+      </div>
+    `;
+    return;
+  }
+
+  resultsEl.innerHTML = `
+    <div class="lineup-results-grid">
+      ${renderRecommendationCard('Best Passing Lineup', 'dim-passing', 'Passing', analysis.bestPassing, analysis.playerCount)}
+      ${renderRecommendationCard('Best Hitting Lineup', 'dim-hitting', 'Hitting', analysis.bestHitting, analysis.playerCount)}
+    </div>
+  `;
 }
 
 /* ============================================================
@@ -1741,11 +2037,11 @@ function wireGlobalEvents(): void {
   // Primary tabs
   document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((tab) => {
     tab.addEventListener('click', () => {
-      ui.view = tab.dataset.view as 'rankings' | 'duel' | 'activity';
+      ui.view = tab.dataset.view as 'rankings' | 'lineups' | 'duel' | 'activity';
       document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((t) => {
         t.setAttribute('aria-selected', t.dataset.view === ui.view ? 'true' : 'false');
       });
-      (['rankings', 'duel', 'activity'] as const).forEach((v) => {
+      (['rankings', 'lineups', 'duel', 'activity'] as const).forEach((v) => {
         document.getElementById('view-' + v)!.classList.toggle('hidden', v !== ui.view);
       });
       renderAll();
@@ -1768,6 +2064,12 @@ function wireGlobalEvents(): void {
   document.getElementById('filter-tier')!.addEventListener('change', (e) => {
     ui.tier = (e.currentTarget as HTMLSelectElement).value as 'ALL' | TierKey;
     renderRankings(computeAllStats(state));
+  });
+
+  // Lineup clear button
+  document.getElementById('btn-clear-lineup')!.addEventListener('click', () => {
+    ui.lineupSelectedIds = [];
+    renderLineups(computeAllStats(state));
   });
 
   // Duel dimension pills

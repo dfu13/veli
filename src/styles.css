@@ -932,3 +932,258 @@ button:disabled {
   0% { opacity: 0; transform: translateY(6px) scale(0.985); }
   100% { opacity: 1; transform: translateY(0) scale(1); }
 }
+
+/* ==================== LINEUPS ==================== */
+.lineup-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 8px;
+}
+
+.picker-chip {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  border: 1.5px solid var(--border);
+  background: var(--surface-subtle);
+  text-align: left;
+  transition: border-color 120ms ease, background-color 120ms ease, transform 110ms ease;
+}
+
+.picker-chip:hover {
+  border-color: var(--primary);
+}
+
+.picker-chip.selected {
+  border-color: var(--primary);
+  background: rgba(217, 78, 40, 0.08);
+}
+
+[data-theme='dark'] .picker-chip.selected {
+  background: rgba(235, 94, 56, 0.14);
+}
+
+.picker-check {
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--primary-fg);
+}
+
+.picker-chip.selected .picker-check {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.picker-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 1px;
+}
+
+.lineup-results-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+
+.lineup-results-grid > * {
+  min-width: 0;
+}
+
+@media (min-width: 720px) {
+  .lineup-results-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.lineup-metrics {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.metric-box {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.metric-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.metric-val {
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.2;
+  margin-top: 2px;
+}
+
+/* Visual 2x3 Volleyball Court */
+.court-box {
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.court-net {
+  text-align: center;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 5px 0;
+  border-bottom: 2px dashed var(--border);
+  background: var(--surface);
+}
+
+.court-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.court-row + .court-row {
+  border-top: 1px solid var(--border);
+}
+
+.court-cell {
+  padding: 10px 7px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.court-cell + .court-cell {
+  border-left: 1px solid var(--border-subtle);
+}
+
+.court-zone {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.role-tag {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.role-set { color: var(--dim-setting); background: var(--dim-setting-bg); }
+.role-oh { color: var(--dim-hitting); background: var(--dim-hitting-bg); }
+.role-mid { color: var(--dim-blocking); background: var(--dim-blocking-bg); }
+.role-oppo { color: var(--dim-serving); background: var(--dim-serving-bg); }
+.role-flex { color: var(--dim-passing); background: var(--dim-passing-bg); }
+
+.court-player {
+  font-size: 12.5px;
+  font-weight: 700;
+  max-width: 100%;
+}
+
+.court-bench {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px dashed var(--border);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+/* Rotation Breakdown Table */
+.rot-details {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+}
+
+.rot-details summary {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.rot-details summary:hover {
+  color: var(--text);
+}
+
+.rot-table-wrap {
+  margin-top: 10px;
+  overflow-x: auto;
+}
+
+.rot-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.rot-table th {
+  text-align: left;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  padding: 6px 6px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.rot-table td {
+  padding: 6px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: top;
+}
+
+.rot-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.rot-phase {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.rot-phase-rec {
+  color: var(--dim-passing);
+  background: var(--dim-passing-bg);
+}
+
+.rot-phase-srv {
+  color: var(--text-muted);
+  background: var(--surface-subtle);
+}
+
