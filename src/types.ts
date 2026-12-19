@@ -54,7 +54,14 @@ export interface AllStats {
 export interface GoogleConfig {
   clientId: string;
   apiKey: string;
+  authWorkerUrl: string;
   fromEnv: boolean;
+}
+
+export interface StoredAuthSession {
+  accessToken: string;
+  expiresAt: number;
+  session: string; // encrypted refresh token blob from Cloudflare Worker (empty in GIS-only mode)
 }
 
 export type SyncStatus = 'local' | 'connecting' | 'synced' | 'saving' | 'error' | 'expired' | 'readonly';

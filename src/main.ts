@@ -1,20 +1,27 @@
 import './styles.css';
 import {
   clearGoogleConfigOverride,
+  clearSavedAuthSession,
   clearSavedSheetMeta,
   getGoogleConfig,
+  getSavedAuthSession,
   getSavedSheetMeta,
+  saveAuthSession,
   saveGoogleConfigOverride,
   saveSheetMeta,
 } from './config';
 import {
+  consumeWorkerAuthHash,
   createVeliSheet,
   GoogleApiError,
   loadFromSheet,
+  logoutViaWorker,
   openSheetPicker,
+  refreshViaWorker,
   saveToSheet,
   signInWithGoogle,
   signOutGoogle,
+  startWorkerSignIn,
 } from './googleSheets';
 import {
   computeOptimalLineups,
@@ -101,6 +108,7 @@ const ui: {
 const cloud: {
   accessToken: string | null;
   tokenExpiresAt: number;
+  workerSession: string;
   sheet: ConnectedSheet | null;
   status: SyncStatus;
   statusMessage: string;
@@ -110,6 +118,7 @@ const cloud: {
 } = {
   accessToken: null,
   tokenExpiresAt: 0,
+  workerSession: '',
   sheet: null,
   status: 'local',
   statusMessage: '',
@@ -230,20 +239,46 @@ function setUrlSheetParam(sheetId: string | null): void {
 /* ============================================================
    PERSISTENCE (LOCAL + GOOGLE SHEETS AUTO-SYNC)
 ============================================================ */
+function applyAuthSession(auth: { accessToken: string; expiresAt: number; session?: string }): void {
+  cloud.accessToken = auth.accessToken;
+  cloud.tokenExpiresAt = auth.expiresAt;
+  if (typeof auth.session === 'string') {
+    cloud.workerSession = auth.session;
+  }
+  saveAuthSession({
+    accessToken: cloud.accessToken,
+    expiresAt: cloud.tokenExpiresAt,
+    session: cloud.workerSession,
+  });
+}
+
+async function getValidAccessTokenSilently(): Promise<string | null> {
+  if (cloud.accessToken && Date.now() < cloud.tokenExpiresAt) {
+    return cloud.accessToken;
+  }
+  const cfg = getGoogleConfig();
+  if (cloud.workerSession && cfg.authWorkerUrl) {
+    try {
+      const refreshed = await refreshViaWorker(cfg.authWorkerUrl, cloud.workerSession);
+      applyAuthSession(refreshed);
+      return refreshed.accessToken;
+    } catch {
+      clearSavedAuthSession();
+      cloud.accessToken = null;
+      cloud.tokenExpiresAt = 0;
+      cloud.workerSession = '';
+      return null;
+    }
+  }
+  return null;
+}
+
 function persistState(): void {
   saveLocalState(state);
 
   if (!cloud.sheet || !cloud.sheet.canEdit) return;
 
-  if (!cloud.accessToken || Date.now() >= cloud.tokenExpiresAt) {
-    cloud.status = 'expired';
-    cloud.statusMessage = 'Google session expired — reconnect to sync your latest changes.';
-    renderSyncBar();
-    return;
-  }
-
   const sheetId = cloud.sheet.id;
-  const token = cloud.accessToken;
   const snapshot: VeliState = JSON.parse(JSON.stringify(state));
 
   cloud.status = 'saving';
@@ -251,6 +286,13 @@ function persistState(): void {
 
   cloud.saveQueue = cloud.saveQueue
     .then(async () => {
+      const token = await getValidAccessTokenSilently();
+      if (!token) {
+        cloud.status = 'expired';
+        cloud.statusMessage = 'Google session expired — reconnect to sync your latest changes.';
+        renderSyncBar();
+        return;
+      }
       await saveToSheet(token, sheetId, snapshot);
       if (cloud.sheet?.id === sheetId) {
         cloud.status = 'synced';
@@ -260,6 +302,8 @@ function persistState(): void {
     })
     .catch((err: unknown) => {
       if (err instanceof GoogleApiError && err.status === 401) {
+        cloud.accessToken = null;
+        cloud.tokenExpiresAt = 0;
         cloud.status = 'expired';
         cloud.statusMessage = 'Google session expired — sign in again to save.';
       } else {
@@ -275,10 +319,19 @@ function persistState(): void {
    GOOGLE SHEET ACTIONS
 ============================================================ */
 async function ensureSignedIn(prompt: '' | 'consent' | 'select_account' = ''): Promise<string> {
-  if (cloud.accessToken && Date.now() < cloud.tokenExpiresAt) {
-    return cloud.accessToken;
-  }
+  const silentToken = await getValidAccessTokenSilently();
+  if (silentToken) return silentToken;
+
   const cfg = getGoogleConfig();
+
+  // If Auth Worker is configured, redirect through Worker to obtain an encrypted refresh token
+  if (cfg.authWorkerUrl) {
+    startWorkerSignIn(cfg.authWorkerUrl);
+    return new Promise(() => {
+      // page navigates away to Google OAuth
+    });
+  }
+
   if (!cfg.clientId) {
     throw new Error('Add your Google OAuth Client ID in Google Sheet settings first.');
   }
@@ -286,8 +339,7 @@ async function ensureSignedIn(prompt: '' | 'consent' | 'select_account' = ''): P
   renderSyncBar();
   try {
     const { accessToken, expiresAt } = await signInWithGoogle(cfg.clientId, prompt);
-    cloud.accessToken = accessToken;
-    cloud.tokenExpiresAt = expiresAt;
+    applyAuthSession({ accessToken, expiresAt, session: '' });
     if (!cloud.sheet) cloud.status = 'local';
     renderSyncBar();
     return accessToken;
@@ -327,6 +379,7 @@ async function connectSheetById(sheetId: string, silentIfUnauthorized = false): 
     }
     if (err instanceof GoogleApiError && err.status === 401) {
       cloud.accessToken = null;
+      cloud.tokenExpiresAt = 0;
       cloud.status = 'expired';
       renderSyncBar();
     } else {
@@ -410,14 +463,20 @@ async function handleRefreshFromSheet(): Promise<void> {
 }
 
 function handleDisconnectSheet(): void {
+  const cfg = getGoogleConfig();
+  if (cfg.authWorkerUrl && cloud.workerSession) {
+    void logoutViaWorker(cfg.authWorkerUrl, cloud.workerSession);
+  }
   signOutGoogle(cloud.accessToken);
   cloud.accessToken = null;
   cloud.tokenExpiresAt = 0;
+  cloud.workerSession = '';
   cloud.sheet = null;
   cloud.status = 'local';
   cloud.statusMessage = '';
   cloud.pendingUrlSheetId = null;
   cloud.needsPickerForUrlSheet = false;
+  clearSavedAuthSession();
   clearSavedSheetMeta();
   setUrlSheetParam(null);
   renderAll();
@@ -1838,6 +1897,12 @@ function renderStorageModal(): void {
 
   let cloudSectionHtml = '';
 
+  const persistenceLabel = cfg.authWorkerUrl
+    ? cloud.workerSession
+      ? 'Persistent sign-in active (Worker)'
+      : 'Persistent sign-in enabled (Worker)'
+    : 'Browser session (~1 hr across refreshes)';
+
   if (cloud.sheet) {
     const sheetUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(cloud.sheet.id)}/edit`;
     const shareVeliUrl = `${window.location.origin}${window.location.pathname}?sheet=${encodeURIComponent(cloud.sheet.id)}`;
@@ -1847,6 +1912,7 @@ function renderStorageModal(): void {
           <div style="min-width:0;">
             <div style="font-weight:800;font-size:14px;" class="truncate">${esc(cloud.sheet.name)}</div>
             <div class="helper-text">${cloud.sheet.canEdit ? 'Editor access · Auto-syncing' : 'Viewer access · Read-only'}</div>
+            <div class="helper-text">${esc(persistenceLabel)}</div>
           </div>
           <span class="dim-badge ${cloud.sheet.canEdit ? 'tier-good-bg tier-good-text' : 'dim-passing'}">
             ${cloud.sheet.canEdit ? 'Synced' : 'View Only'}
@@ -1879,7 +1945,7 @@ function renderStorageModal(): void {
       <div class="skill-slot stack-sm">
         <div style="font-weight:700;font-size:13.5px;">Signed in with Google</div>
         <p class="helper-text" style="margin:0;">
-          Create a new private Google Sheet in your Drive, or pick an existing / shared Sheet via Google's file picker.
+          ${esc(persistenceLabel)}. Create a new private Google Sheet in your Drive, or pick an existing / shared Sheet.
         </p>
 
         <div>
@@ -1920,7 +1986,7 @@ function renderStorageModal(): void {
   const credsSectionHtml = !cfg.fromEnv
     ? `
       <details ${!hasCreds ? 'open' : ''} class="skill-slot">
-        <summary style="font-size:12.5px;font-weight:700;cursor:pointer;">Google API Credentials (this browser)</summary>
+        <summary style="font-size:12.5px;font-weight:700;cursor:pointer;">Google API &amp; Worker Settings (this browser)</summary>
         <form id="form-google-creds" class="stack-sm" style="margin-top:10px;">
           <div>
             <label for="inp-client-id" class="field-label">OAuth Client ID</label>
@@ -1930,9 +1996,13 @@ function renderStorageModal(): void {
             <label for="inp-api-key" class="field-label">Google Picker API Key</label>
             <input id="inp-api-key" type="text" class="input" value="${esc(cfg.apiKey)}" placeholder="AIzaSy..." />
           </div>
+          <div>
+            <label for="inp-worker-url" class="field-label">Auth Worker URL (optional, for persistent sign-in)</label>
+            <input id="inp-worker-url" type="url" class="input" value="${esc(cfg.authWorkerUrl)}" placeholder="https://veli-auth.your-subdomain.workers.dev" />
+          </div>
           <div style="display:flex;gap:8px;justify-content:flex-end;">
-            ${hasCreds ? `<button id="btn-clear-creds" type="button" class="btn btn-ghost btn-sm">Clear</button>` : ''}
-            <button type="submit" class="btn btn-primary btn-sm">Save Credentials</button>
+            ${hasCreds || cfg.authWorkerUrl ? `<button id="btn-clear-creds" type="button" class="btn btn-ghost btn-sm">Clear</button>` : ''}
+            <button type="submit" class="btn btn-primary btn-sm">Save Settings</button>
           </div>
         </form>
       </details>
@@ -1989,17 +2059,18 @@ function renderStorageModal(): void {
     e.preventDefault();
     const cid = (body.querySelector('#inp-client-id') as HTMLInputElement).value.trim();
     const key = (body.querySelector('#inp-api-key') as HTMLInputElement).value.trim();
-    saveGoogleConfigOverride(cid, key);
+    const wurl = (body.querySelector('#inp-worker-url') as HTMLInputElement).value.trim();
+    saveGoogleConfigOverride(cid, key, wurl);
     renderStorageModal();
     renderSyncBar();
-    showToast('Saved Google credentials for this browser');
+    showToast('Saved settings for this browser');
   });
 
   body.querySelector('#btn-clear-creds')?.addEventListener('click', () => {
     clearGoogleConfigOverride();
     renderStorageModal();
     renderSyncBar();
-    showToast('Cleared browser Google credentials');
+    showToast('Cleared browser Google settings');
   });
 
   // Bind backup tools
@@ -2174,8 +2245,68 @@ function wireGlobalEvents(): void {
 }
 
 /* ============================================================
-   BOOT
+   BOOT (RESTORE SESSION & AUTO-CONNECT SHEET)
 ============================================================ */
+async function bootstrapAuthAndSheet(): Promise<void> {
+  const cfg = getGoogleConfig();
+
+  // 1. Handle redirect callback from Cloudflare Worker (#veli_auth=... or #veli_auth_error=...)
+  const hashResult = consumeWorkerAuthHash();
+  if (hashResult) {
+    if (hashResult.error) {
+      showToast(`Google sign-in error: ${hashResult.error}`);
+    } else if (hashResult.auth) {
+      applyAuthSession(hashResult.auth);
+      const targetId = cloud.pendingUrlSheetId || getSavedSheetMeta()?.id || null;
+      if (targetId) {
+        await connectSheetById(targetId, true);
+      } else {
+        renderAll();
+        openStorageModal();
+        showToast('Signed in with Google — create or pick a Sheet');
+      }
+      return;
+    }
+  }
+
+  // 2. Restore saved session from localStorage (survives refreshes & tab closes)
+  const saved = getSavedAuthSession();
+  if (saved) {
+    if (saved.accessToken && Date.now() < saved.expiresAt) {
+      cloud.accessToken = saved.accessToken;
+      cloud.tokenExpiresAt = saved.expiresAt;
+      cloud.workerSession = saved.session;
+    } else if (saved.session && cfg.authWorkerUrl) {
+      // Silently refresh expired 1-hour access token via Cloudflare Worker
+      cloud.workerSession = saved.session;
+      cloud.status = 'connecting';
+      renderSyncBar();
+      try {
+        const refreshed = await refreshViaWorker(cfg.authWorkerUrl, saved.session);
+        applyAuthSession(refreshed);
+      } catch {
+        clearSavedAuthSession();
+        cloud.workerSession = '';
+        cloud.status = 'local';
+        renderSyncBar();
+      }
+    } else {
+      clearSavedAuthSession();
+    }
+  }
+
+  // 3. If we have a live token + a remembered/URL sheet, auto-connect with zero clicks
+  if (cloud.accessToken && Date.now() < cloud.tokenExpiresAt) {
+    const targetId = cloud.pendingUrlSheetId || getSavedSheetMeta()?.id || null;
+    if (targetId) {
+      await connectSheetById(targetId, true);
+      return;
+    }
+  }
+
+  renderAll();
+}
+
 initTheme();
 mountApp();
 
@@ -2187,3 +2318,4 @@ if (urlSheetId && urlSheetId.trim()) {
 }
 
 renderAll();
+void bootstrapAuthAndSheet();

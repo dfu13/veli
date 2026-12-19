@@ -1,0 +1,6 @@
+name = "veli-auth"
+main = "src/index.ts"
+compatibility_date = "2025-12-01"
+
+[vars]
+ALLOWED_ORIGINS = "https://veli.davidrayfu.com,http://localhost:5173"

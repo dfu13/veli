@@ -1,38 +1,43 @@
-import type { GoogleConfig } from './types';
+import type { GoogleConfig, StoredAuthSession } from './types';
 
 const OVERRIDE_KEY = 'veli_google_config_override_v1';
 const LAST_SHEET_KEY = 'veli_last_sheet_v1';
+const AUTH_SESSION_KEY = 'veli_auth_session_v1';
+
+function normalizeUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
 
 export function getGoogleConfig(): GoogleConfig {
   const envClientId = (import.meta.env.VITE_GOOGLE_CLIENT_ID || '').trim();
   const envApiKey = (import.meta.env.VITE_GOOGLE_API_KEY || '').trim();
+  const envWorkerUrl = normalizeUrl(import.meta.env.VITE_AUTH_WORKER_URL || '');
 
-  if (envClientId && envApiKey) {
-    return { clientId: envClientId, apiKey: envApiKey, fromEnv: true };
-  }
-
+  let override: Partial<GoogleConfig> = {};
   try {
     const raw = window.localStorage.getItem(OVERRIDE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<GoogleConfig>;
-      return {
-        clientId: (parsed.clientId || envClientId || '').trim(),
-        apiKey: (parsed.apiKey || envApiKey || '').trim(),
-        fromEnv: false,
-      };
-    }
+    if (raw) override = JSON.parse(raw) as Partial<GoogleConfig>;
   } catch {
     // ignore storage errors
   }
 
-  return { clientId: envClientId, apiKey: envApiKey, fromEnv: false };
+  return {
+    clientId: (envClientId || override.clientId || '').trim(),
+    apiKey: (envApiKey || override.apiKey || '').trim(),
+    authWorkerUrl: normalizeUrl(envWorkerUrl || override.authWorkerUrl || ''),
+    fromEnv: Boolean(envClientId && envApiKey && envWorkerUrl),
+  };
 }
 
-export function saveGoogleConfigOverride(clientId: string, apiKey: string): void {
+export function saveGoogleConfigOverride(clientId: string, apiKey: string, authWorkerUrl = ''): void {
   try {
     window.localStorage.setItem(
       OVERRIDE_KEY,
-      JSON.stringify({ clientId: clientId.trim(), apiKey: apiKey.trim() }),
+      JSON.stringify({
+        clientId: clientId.trim(),
+        apiKey: apiKey.trim(),
+        authWorkerUrl: normalizeUrl(authWorkerUrl),
+      }),
     );
   } catch {
     // ignore
@@ -42,6 +47,40 @@ export function saveGoogleConfigOverride(clientId: string, apiKey: string): void
 export function clearGoogleConfigOverride(): void {
   try {
     window.localStorage.removeItem(OVERRIDE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function getSavedAuthSession(): StoredAuthSession | null {
+  try {
+    const raw = window.localStorage.getItem(AUTH_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredAuthSession>;
+    if (typeof parsed.accessToken === 'string' && typeof parsed.expiresAt === 'number') {
+      return {
+        accessToken: parsed.accessToken,
+        expiresAt: parsed.expiresAt,
+        session: typeof parsed.session === 'string' ? parsed.session : '',
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function saveAuthSession(auth: StoredAuthSession): void {
+  try {
+    window.localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(auth));
+  } catch {
+    // ignore
+  }
+}
+
+export function clearSavedAuthSession(): void {
+  try {
+    window.localStorage.removeItem(AUTH_SESSION_KEY);
   } catch {
     // ignore
   }

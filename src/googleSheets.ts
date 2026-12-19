@@ -7,7 +7,15 @@ import {
   TIER_ORDER,
   TIERS,
 } from './ranking';
-import type { ConnectedSheet, DimensionKey, HistoryEntry, Player, TierKey, VeliState } from './types';
+import type {
+  ConnectedSheet,
+  DimensionKey,
+  HistoryEntry,
+  Player,
+  StoredAuthSession,
+  TierKey,
+  VeliState,
+} from './types';
 
 const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const REQUIRED_TABS = ['Players', 'Rankings', 'History'] as const;
@@ -140,6 +148,90 @@ export function signOutGoogle(accessToken: string | null): void {
     } catch {
       // ignore
     }
+  }
+}
+
+export function startWorkerSignIn(workerUrl: string): void {
+  const loginUrl = new URL(`${workerUrl.replace(/\/+$/, '')}/auth/login`);
+  loginUrl.searchParams.set('origin', window.location.origin);
+  loginUrl.searchParams.set('returnPath', `${window.location.pathname}${window.location.search}`);
+  window.location.assign(loginUrl.toString());
+}
+
+export function consumeWorkerAuthHash(): { auth?: StoredAuthSession; error?: string } | null {
+  const rawHash = window.location.hash || '';
+  if (!rawHash.startsWith('#veli_auth=') && !rawHash.startsWith('#veli_auth_error=')) {
+    return null;
+  }
+
+  // Strip sensitive token fragment from address bar immediately
+  try {
+    const cleanUrl = `${window.location.pathname}${window.location.search}`;
+    window.history.replaceState({}, '', cleanUrl);
+  } catch {
+    // ignore
+  }
+
+  if (rawHash.startsWith('#veli_auth_error=')) {
+    return { error: decodeURIComponent(rawHash.slice('#veli_auth_error='.length)) };
+  }
+
+  try {
+    const b64url = rawHash.slice('#veli_auth='.length);
+    const padded = b64url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64url.length % 4)) % 4);
+    const jsonStr = new TextDecoder().decode(Uint8Array.from(atob(padded), (c) => c.charCodeAt(0)));
+    const parsed = JSON.parse(jsonStr) as Partial<StoredAuthSession>;
+    if (typeof parsed.accessToken === 'string' && typeof parsed.expiresAt === 'number') {
+      return {
+        auth: {
+          accessToken: parsed.accessToken,
+          expiresAt: parsed.expiresAt,
+          session: typeof parsed.session === 'string' ? parsed.session : '',
+        },
+      };
+    }
+  } catch {
+    return { error: 'Could not read Google login response' };
+  }
+  return { error: 'Incomplete Google login response' };
+}
+
+export async function refreshViaWorker(
+  workerUrl: string,
+  session: string,
+): Promise<StoredAuthSession> {
+  const res = await fetch(`${workerUrl.replace(/\/+$/, '')}/auth/refresh`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session }),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as Partial<StoredAuthSession> & {
+    error?: string;
+    detail?: string;
+  };
+
+  if (!res.ok || !data.accessToken || typeof data.expiresAt !== 'number') {
+    throw new GoogleApiError(data.detail || data.error || 'Session refresh expired', res.status || 401);
+  }
+
+  return {
+    accessToken: data.accessToken,
+    expiresAt: data.expiresAt,
+    session: typeof data.session === 'string' ? data.session : session,
+  };
+}
+
+export async function logoutViaWorker(workerUrl: string, session: string): Promise<void> {
+  if (!workerUrl || !session) return;
+  try {
+    await fetch(`${workerUrl.replace(/\/+$/, '')}/auth/logout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session }),
+    });
+  } catch {
+    // best-effort logout
   }
 }
 
