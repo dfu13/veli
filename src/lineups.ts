@@ -84,8 +84,67 @@ function getScoreMap(state: VeliState, stats: AllStats, playerIds: string[]): Re
   return map;
 }
 
-function isPullBackEligible(role: LineupRole): boolean {
-  return role === 'OH1' || role === 'OH2' || role === 'Oppo';
+interface ReceiveOption {
+  pulled: CourtSlot;
+  line: [CourtSlot, CourtSlot, CourtSlot]; // Left, Middle, Right
+}
+
+/**
+ * Overlap-legal serve-receive formations when the active setter is hidden from the back row:
+ * - Setter in Z1 (backRow[2]): pull either Oppo (Z4 -> Left) or OH1 (Z2 -> Right)
+ * - Setter in Z6 (backRow[1]): pull OH2 only (Z4 -> Left or Middle)
+ * - Setter in Z5 (backRow[0]): pull either OH2 (Z3 -> Left or Middle) or Oppo (Z2 -> Right or Middle)
+ * Falls back gracefully for 7-player bench-setter rotation if a backup setter is back-row.
+ */
+function getReceiveOptions(
+  setterBackIdx: number,
+  frontRow: [CourtSlot, CourtSlot, CourtSlot], // [Z4 (FL), Z3 (FM), Z2 (FR)]
+  backRow: [CourtSlot, CourtSlot, CourtSlot], // [Z5 (BL), Z6 (BM), Z1 (BR)]
+): ReceiveOption[] {
+  const [z5, z6, z1] = backRow;
+  const options: ReceiveOption[] = [];
+
+  if (setterBackIdx === 2) {
+    // Setter in Z1 (BR): remaining back row is Z5 (L), Z6 (M)
+    const oppo = frontRow.find((s) => s.role === 'Oppo');
+    const oh1 = frontRow.find((s) => s.role === 'OH1');
+    if (oppo) options.push({ pulled: oppo, line: [oppo, z5, z6] });
+    if (oh1) options.push({ pulled: oh1, line: [z5, z6, oh1] });
+  } else if (setterBackIdx === 1) {
+    // Setter in Z6 (BM): remaining back row is Z5 (L), Z1 (R) — only OH2 pulls back
+    const oh2 = frontRow.find((s) => s.role === 'OH2');
+    if (oh2) {
+      options.push({ pulled: oh2, line: [oh2, z5, z1] });
+      options.push({ pulled: oh2, line: [z5, oh2, z1] });
+    }
+  } else if (setterBackIdx === 0) {
+    // Setter in Z5 (BL): remaining back row is Z6 (M), Z1 (R)
+    const oh2 = frontRow.find((s) => s.role === 'OH2');
+    const oppo = frontRow.find((s) => s.role === 'Oppo');
+    if (oh2) {
+      options.push({ pulled: oh2, line: [oh2, z6, z1] });
+      options.push({ pulled: oh2, line: [z6, oh2, z1] });
+    }
+    if (oppo) {
+      options.push({ pulled: oppo, line: [z6, z1, oppo] });
+      options.push({ pulled: oppo, line: [z6, oppo, z1] });
+    }
+  }
+
+  // Fallback for 7-player rotation when designated Set is on bench and a backup setter is back-row
+  if (!options.length) {
+    const fallbackPool = frontRow.filter(
+      (s) => s.role === 'OH1' || s.role === 'OH2' || s.role === 'Oppo' || s.role === 'Flex',
+    );
+    const pool = fallbackPool.length ? fallbackPool : frontRow;
+    for (const cand of pool) {
+      const line: [CourtSlot, CourtSlot, CourtSlot] = [z5, z6, z1];
+      line[setterBackIdx] = cand;
+      options.push({ pulled: cand, line });
+    }
+  }
+
+  return options;
 }
 
 function isAdjacentPair(line: [CourtSlot, CourtSlot, CourtSlot], idA: string, idB: string): boolean {
@@ -191,33 +250,30 @@ function evaluatePermutation(
     const serveWeakAdj = isAdjacentPair(serveReceivers, weakA, weakB);
     if (serveWeakAdj) serveAdjWeakCount++;
 
-    // 2. RECEIVING phase: hide active setter if in back row by pulling back an OH or Oppo from front row
+    // 2. RECEIVING phase: hide active setter if in back row using allowed pull-back options per zone
     let receiveReceivers: [CourtSlot, CourtSlot, CourtSlot] = [z5, z6, z1];
     let pulledBack: CourtSlot | null = null;
     const setterBackIdx = activeSetter ? backRow.findIndex((s) => s.player.id === activeSetter!.player.id) : -1;
 
     if (setterBackIdx !== -1) {
-      const candidates = frontRow.filter((s) => isPullBackEligible(s.role));
-      const pool = candidates.length ? candidates : frontRow;
+      const options = getReceiveOptions(setterBackIdx, frontRow, backRow);
 
-      // Pick the front-row OH/Oppo that avoids weak-receiver adjacency first, then maximizes passing score
-      let bestPull = pool[0];
-      let bestLine: [CourtSlot, CourtSlot, CourtSlot] = [z5, z6, z1];
+      // Pick the option that avoids weak-receiver adjacency first, then maximizes passing score
+      let bestPull = options[0].pulled;
+      let bestLine = options[0].line;
       let bestAdj = true;
       let bestPass = -1;
 
-      for (const cand of pool) {
-        const line: [CourtSlot, CourtSlot, CourtSlot] = [z5, z6, z1];
-        line[setterBackIdx] = cand;
-        const adj = isAdjacentPair(line, weakA, weakB);
+      for (const opt of options) {
+        const adj = isAdjacentPair(opt.line, weakA, weakB);
         const passSum =
-          scoreMap[line[0].player.id].passing +
-          scoreMap[line[1].player.id].passing +
-          scoreMap[line[2].player.id].passing;
+          scoreMap[opt.line[0].player.id].passing +
+          scoreMap[opt.line[1].player.id].passing +
+          scoreMap[opt.line[2].player.id].passing;
 
         if ((!adj && bestAdj) || (adj === bestAdj && passSum > bestPass)) {
-          bestPull = cand;
-          bestLine = line;
+          bestPull = opt.pulled;
+          bestLine = opt.line;
           bestAdj = adj;
           bestPass = passSum;
         }
