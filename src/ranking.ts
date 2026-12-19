@@ -376,3 +376,52 @@ export function pickNextDuel(
     key: chosen.key,
   };
 }
+
+/**
+ * Deterministic fingerprint of VeliState that stays invariant across
+ * Google Sheets write -> read round trips, used for conflict detection.
+ */
+export function computeStateFingerprint(state: VeliState): string {
+  const validPlayers = new Map<string, [string, string, number]>();
+  for (const p of Object.values(state.players)) {
+    const id = String(p.id || '').trim();
+    const name = String(p.name || '').trim();
+    const createdAt = Number.isFinite(Number(p.createdAt)) ? Number(p.createdAt) : 0;
+    if (id && name) {
+      validPlayers.set(id, [id, name, createdAt]);
+    }
+  }
+
+  const players = Array.from(validPlayers.values()).sort((a, b) => a[0].localeCompare(b[0]));
+
+  const rankings = DIM_ORDER.map((dim) => {
+    const seen = new Set<string>();
+    return TIER_ORDER.map((tier) => {
+      const raw = state.rankings[dim]?.[tier] || [];
+      const out: string[] = [];
+      for (const rawPid of raw) {
+        const pid = String(rawPid || '').trim();
+        if (pid && validPlayers.has(pid) && !seen.has(pid)) {
+          seen.add(pid);
+          out.push(pid);
+        }
+      }
+      return out;
+    });
+  });
+
+  const history = (state.history || [])
+    .slice(0, 60)
+    .map((h) => {
+      const id = String(h.id || '').trim();
+      const timestamp = Number.isFinite(Number(h.timestamp)) ? Number(h.timestamp) : 0;
+      const rawDim = String(h.dim || '').trim().toLowerCase();
+      const dim = DIM_ORDER.includes(rawDim as DimensionKey) ? rawDim : 'overall';
+      const playerId = String(h.playerId || '').trim();
+      const text = String(h.text || '').trim();
+      return id && text ? ([id, timestamp, dim, playerId, text] as const) : null;
+    })
+    .filter((entry): entry is readonly [string, number, string, string, string] => entry !== null);
+
+  return JSON.stringify({ players, rankings, history });
+}

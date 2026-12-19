@@ -64,10 +64,19 @@ export interface StoredAuthSession {
   session: string; // encrypted refresh token blob from Cloudflare Worker (empty in GIS-only mode)
 }
 
-export type SyncStatus = 'local' | 'connecting' | 'synced' | 'saving' | 'error' | 'expired' | 'readonly';
+export type SyncStatus =
+  | 'local'
+  | 'connecting'
+  | 'synced'
+  | 'saving'
+  | 'conflict'
+  | 'error'
+  | 'expired'
+  | 'readonly';
 
 export interface ConnectedSheet {
   id: string;
   name: string;
   canEdit: boolean;
+  revision?: string;
 }

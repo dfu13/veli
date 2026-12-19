@@ -1,6 +1,7 @@
 import { extractAppId } from './config';
 import {
   computeAllStats,
+  computeStateFingerprint,
   createEmptyState,
   DIM_ORDER,
   emptyRankings,
@@ -26,6 +27,17 @@ export class GoogleApiError extends Error {
     super(message);
     this.name = 'GoogleApiError';
     this.status = status;
+  }
+}
+
+export class SheetConflictError extends Error {
+  remoteState: VeliState;
+  remoteFingerprint: string;
+  constructor(remoteState: VeliState, remoteFingerprint: string) {
+    super('This Google Sheet was updated in another window or by another user.');
+    this.name = 'SheetConflictError';
+    this.remoteState = remoteState;
+    this.remoteFingerprint = remoteFingerprint;
   }
 }
 
@@ -303,11 +315,34 @@ async function googleFetch<T>(url: string, accessToken: string, init: RequestIni
   return (await res.json()) as T;
 }
 
+export async function getSheetMetadata(
+  accessToken: string,
+  sheetId: string,
+): Promise<ConnectedSheet> {
+  const fileMeta = await googleFetch<{
+    id: string;
+    name: string;
+    version?: string | number;
+    modifiedTime?: string;
+    capabilities?: { canEdit?: boolean };
+  }>(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(sheetId)}?fields=id,name,version,modifiedTime,capabilities(canEdit)`,
+    accessToken,
+  );
+
+  return {
+    id: fileMeta.id,
+    name: fileMeta.name || 'Veli Rankings',
+    canEdit: Boolean(fileMeta.capabilities?.canEdit),
+    revision: String(fileMeta.version ?? fileMeta.modifiedTime ?? ''),
+  };
+}
+
 export async function createVeliSheet(
   accessToken: string,
   title: string,
   initialState?: VeliState,
-): Promise<ConnectedSheet> {
+): Promise<{ sheet: ConnectedSheet; fingerprint: string }> {
   const created = await googleFetch<{ spreadsheetId: string; properties?: { title?: string } }>(
     'https://sheets.googleapis.com/v4/spreadsheets',
     accessToken,
@@ -322,14 +357,17 @@ export async function createVeliSheet(
     },
   );
 
+  const seed = initialState || createEmptyState();
+  const saved = await saveToSheet(accessToken, created.spreadsheetId, seed, { force: true });
+
   const sheet: ConnectedSheet = {
     id: created.spreadsheetId,
     name: created.properties?.title || title || 'Veli Volleyball Rankings',
     canEdit: true,
+    revision: saved.revision,
   };
 
-  await saveToSheet(accessToken, sheet.id, initialState || createEmptyState());
-  return sheet;
+  return { sheet, fingerprint: saved.fingerprint };
 }
 
 function tierLabelToKey(raw: string): TierKey | null {
@@ -340,88 +378,17 @@ function tierLabelToKey(raw: string): TierKey | null {
   return null;
 }
 
-export async function loadFromSheet(
-  accessToken: string,
-  sheetId: string,
-): Promise<{ sheet: ConnectedSheet; state: VeliState }> {
-  // 1. Check Drive file metadata + canEdit capability (detects Viewer vs Editor on shared sheets)
-  const fileMeta = await googleFetch<{
-    id: string;
-    name: string;
-    capabilities?: { canEdit?: boolean };
-  }>(
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(sheetId)}?fields=id,name,capabilities(canEdit)`,
-    accessToken,
-  );
-
-  const canEdit = Boolean(fileMeta.capabilities?.canEdit);
-  const sheet: ConnectedSheet = {
-    id: fileMeta.id,
-    name: fileMeta.name || 'Veli Rankings',
-    canEdit,
-  };
-
-  // 2. Inspect existing tabs
-  const spreadsheetMeta = await googleFetch<{
-    sheets?: Array<{ properties?: { title?: string } }>;
-  }>(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}?fields=sheets.properties.title`,
-    accessToken,
-  );
-
-  const existingTabs = new Set(
-    (spreadsheetMeta.sheets || [])
-      .map((s) => s.properties?.title)
-      .filter((t): t is string => Boolean(t)),
-  );
-
-  const missingTabs = REQUIRED_TABS.filter((tab) => !existingTabs.has(tab));
-
-  if (missingTabs.length > 0) {
-    if (!canEdit) {
-      throw new Error('This shared Google Sheet does not appear to be initialized by Veli yet.');
-    }
-    await googleFetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}:batchUpdate`,
-      accessToken,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          requests: missingTabs.map((tabTitle) => ({
-            addSheet: { properties: { title: tabTitle } },
-          })),
-        }),
-      },
-    );
-    // Write initial headers if completely fresh
-    if (missingTabs.length === REQUIRED_TABS.length) {
-      const empty = createEmptyState();
-      await saveToSheet(accessToken, sheetId, empty);
-      return { sheet, state: empty };
-    }
-  }
-
-  // 3. Read all 3 tabs in one batchGet
-  const ranges = ['Players!A2:C', 'Rankings!A2:F', 'History!A2:E']
-    .map((r) => `ranges=${encodeURIComponent(r)}`)
-    .join('&');
-
-  const data = await googleFetch<{
-    valueRanges?: Array<{ values?: string[][] }>;
-  }>(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values:batchGet?${ranges}`,
-    accessToken,
-  );
-
-  const playerRows = data.valueRanges?.[0]?.values || [];
-  const rankingRows = data.valueRanges?.[1]?.values || [];
-  const historyRows = data.valueRanges?.[2]?.values || [];
-
+export function parseSheetValuesToState(
+  playerRows: Array<Array<string | number>>,
+  rankingRows: Array<Array<string | number>>,
+  historyRows: Array<Array<string | number>>,
+): VeliState {
   const players: Record<string, Player> = {};
   for (const row of playerRows) {
-    const id = (row[0] || '').trim();
-    const name = (row[1] || '').trim();
-    const createdAt = Number(row[2]) || Date.now();
+    const id = String(row[0] ?? '').trim();
+    const name = String(row[1] ?? '').trim();
+    const rawCreated = Number(row[2]);
+    const createdAt = Number.isFinite(rawCreated) ? rawCreated : 0;
     if (id && name) {
       players[id] = { id, name, createdAt };
     }
@@ -437,10 +404,10 @@ export async function loadFromSheet(
   };
 
   for (const row of rankingRows) {
-    const dim = (row[0] || '').trim().toLowerCase() as DimensionKey;
-    const tier = tierLabelToKey(row[1] || '');
+    const dim = String(row[0] ?? '').trim().toLowerCase() as DimensionKey;
+    const tier = tierLabelToKey(String(row[1] ?? ''));
     const pos = Number(row[2]);
-    const pid = (row[3] || '').trim();
+    const pid = String(row[3] ?? '').trim();
     if (DIM_ORDER.includes(dim) && tier && pid && players[pid]) {
       staged[dim][tier].push({ pos: Number.isFinite(pos) ? pos : 9999, pid });
     }
@@ -462,31 +429,32 @@ export async function loadFromSheet(
 
   const history: HistoryEntry[] = [];
   for (const row of historyRows) {
-    const id = (row[0] || '').trim();
-    const timestamp = Number(row[1]) || Date.now();
-    const rawDim = (row[2] || '').trim().toLowerCase();
+    const id = String(row[0] ?? '').trim();
+    const rawTs = Number(row[1]);
+    const timestamp = Number.isFinite(rawTs) ? rawTs : 0;
+    const rawDim = String(row[2] ?? '').trim().toLowerCase();
     const dim = (DIM_ORDER.includes(rawDim as DimensionKey) ? rawDim : 'overall') as DimensionKey | 'overall';
-    const playerId = (row[3] || '').trim();
-    const text = (row[4] || '').trim();
+    const playerId = String(row[3] ?? '').trim();
+    const text = String(row[4] ?? '').trim();
     if (id && text) {
       history.push({ id, timestamp, dim, playerId, text });
     }
   }
 
-  return { sheet, state: { players, rankings, history: history.slice(0, 60) } };
+  return { players, rankings, history: history.slice(0, 60) };
 }
 
-export async function saveToSheet(
-  accessToken: string,
-  sheetId: string,
-  state: VeliState,
-): Promise<void> {
+export function serializeStateToSheetValues(state: VeliState): {
+  playerValues: Array<Array<string | number>>;
+  rankingValues: Array<Array<string | number>>;
+  historyValues: Array<Array<string | number>>;
+} {
   const stats = computeAllStats(state);
 
   const playerValues: Array<Array<string | number>> = [
     ['id', 'name', 'createdAt'],
     ...Object.values(state.players)
-      .sort((a, b) => a.createdAt - b.createdAt)
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
       .map((p) => [p.id, p.name, p.createdAt]),
   ];
 
@@ -518,6 +486,101 @@ export async function saveToSheet(
     ...state.history.slice(0, 60).map((h) => [h.id, h.timestamp, h.dim, h.playerId, h.text]),
   ];
 
+  return { playerValues, rankingValues, historyValues };
+}
+
+export async function readSheetState(
+  accessToken: string,
+  sheetId: string,
+): Promise<{ state: VeliState; fingerprint: string }> {
+  const ranges = ['Players!A2:C', 'Rankings!A2:F', 'History!A2:E']
+    .map((r) => `ranges=${encodeURIComponent(r)}`)
+    .join('&');
+
+  const data = await googleFetch<{
+    valueRanges?: Array<{ values?: string[][] }>;
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values:batchGet?${ranges}`,
+    accessToken,
+  );
+
+  const playerRows = data.valueRanges?.[0]?.values || [];
+  const rankingRows = data.valueRanges?.[1]?.values || [];
+  const historyRows = data.valueRanges?.[2]?.values || [];
+
+  const parsed = parseSheetValuesToState(playerRows, rankingRows, historyRows);
+  return { state: parsed, fingerprint: computeStateFingerprint(parsed) };
+}
+
+export async function loadFromSheet(
+  accessToken: string,
+  sheetId: string,
+): Promise<{ sheet: ConnectedSheet; state: VeliState; fingerprint: string }> {
+  // 1. Check Drive file metadata + canEdit capability + revision (detects Viewer vs Editor on shared sheets)
+  const sheet = await getSheetMetadata(accessToken, sheetId);
+
+  // 2. Inspect existing tabs
+  const spreadsheetMeta = await googleFetch<{
+    sheets?: Array<{ properties?: { title?: string } }>;
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}?fields=sheets.properties.title`,
+    accessToken,
+  );
+
+  const existingTabs = new Set(
+    (spreadsheetMeta.sheets || [])
+      .map((s) => s.properties?.title)
+      .filter((t): t is string => Boolean(t)),
+  );
+
+  const missingTabs = REQUIRED_TABS.filter((tab) => !existingTabs.has(tab));
+
+  if (missingTabs.length > 0) {
+    if (!sheet.canEdit) {
+      throw new Error('This shared Google Sheet does not appear to be initialized by Veli yet.');
+    }
+    await googleFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          requests: missingTabs.map((tabTitle) => ({
+            addSheet: { properties: { title: tabTitle } },
+          })),
+        }),
+      },
+    );
+    // Write initial headers if completely fresh
+    if (missingTabs.length === REQUIRED_TABS.length) {
+      const empty = createEmptyState();
+      const saved = await saveToSheet(accessToken, sheetId, empty, { force: true });
+      sheet.revision = saved.revision || sheet.revision;
+      return { sheet, state: empty, fingerprint: saved.fingerprint };
+    }
+  }
+
+  // 3. Read all 3 tabs in one batchGet
+  const { state, fingerprint } = await readSheetState(accessToken, sheetId);
+  return { sheet, state, fingerprint };
+}
+
+export async function saveToSheet(
+  accessToken: string,
+  sheetId: string,
+  state: VeliState,
+  options?: { expectedFingerprint?: string | null; force?: boolean },
+): Promise<{ fingerprint: string; revision: string }> {
+  // Pre-write conflict check: verify no other window/device/editor modified the Sheet since our last sync
+  if (!options?.force && options?.expectedFingerprint) {
+    const remote = await readSheetState(accessToken, sheetId);
+    if (remote.fingerprint !== options.expectedFingerprint) {
+      throw new SheetConflictError(remote.state, remote.fingerprint);
+    }
+  }
+
+  const { playerValues, rankingValues, historyValues } = serializeStateToSheetValues(state);
+
   // Clear existing ranges first so removed rows don't linger
   await googleFetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values:batchClear`,
@@ -546,4 +609,15 @@ export async function saveToSheet(
       }),
     },
   );
+
+  // Best-effort refresh Drive revision metadata so our own write doesn't trigger a focus reload
+  let revision = '';
+  try {
+    const meta = await getSheetMetadata(accessToken, sheetId);
+    revision = meta.revision || '';
+  } catch {
+    // Non-fatal: fingerprint check still protects saves
+  }
+
+  return { fingerprint: computeStateFingerprint(state), revision };
 }

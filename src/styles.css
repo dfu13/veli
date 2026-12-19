@@ -270,7 +270,7 @@ button:disabled {
 
 .sync-dot.synced { background: var(--good); }
 .sync-dot.saving, .sync-dot.connecting { background: var(--okay); }
-.sync-dot.error, .sync-dot.expired { background: var(--bad); }
+.sync-dot.error, .sync-dot.expired, .sync-dot.conflict { background: var(--bad); }
 .sync-dot.readonly { background: var(--dim-passing); }
 
 /* Primary Tabs */
@@ -353,6 +353,15 @@ button:disabled {
 }
 
 .banner-text strong {
+  color: var(--text);
+}
+
+.banner-warning {
+  border-color: var(--bad);
+  background: var(--bad-bg);
+}
+
+.banner-warning .banner-text {
   color: var(--text);
 }
 

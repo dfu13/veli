@@ -13,12 +13,15 @@ import {
 import {
   consumeWorkerAuthHash,
   createVeliSheet,
+  getSheetMetadata,
   GoogleApiError,
   loadFromSheet,
   logoutViaWorker,
   openSheetPicker,
+  readSheetState,
   refreshViaWorker,
   saveToSheet,
+  SheetConflictError,
   signInWithGoogle,
   signOutGoogle,
   startWorkerSignIn,
@@ -34,6 +37,7 @@ import {
   computeAllStats,
   computeDimensionStats,
   computeScoreForIndex,
+  computeStateFingerprint,
   createEmptyState,
   createSampleState,
   DIM_META,
@@ -105,6 +109,20 @@ const ui: {
   lineupSelectedIds: [],
 };
 
+const TAB_SYNC_KEY = 'veli_tab_sync_v1';
+const TAB_ID = `tab_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+const REMOTE_CHECK_MIN_INTERVAL_MS = 4000;
+
+interface TabSyncMessage {
+  tabId: string;
+  sheetId: string | null;
+  fingerprint: string;
+  revision: string;
+  syncedToCloud: boolean;
+  updatedAt: number;
+  state: VeliState;
+}
+
 const cloud: {
   accessToken: string | null;
   tokenExpiresAt: number;
@@ -115,6 +133,13 @@ const cloud: {
   pendingUrlSheetId: string | null;
   needsPickerForUrlSheet: boolean;
   saveQueue: Promise<void>;
+  lastSyncedFingerprint: string | null;
+  conflictPendingState: VeliState | null;
+  conflictRemoteState: VeliState | null;
+  conflictRemoteFingerprint: string | null;
+  lastRemoteCheckAt: number;
+  remoteCheckInFlight: boolean;
+  deferredRefresh: boolean;
 } = {
   accessToken: null,
   tokenExpiresAt: 0,
@@ -125,6 +150,13 @@ const cloud: {
   pendingUrlSheetId: null,
   needsPickerForUrlSheet: false,
   saveQueue: Promise.resolve(),
+  lastSyncedFingerprint: null,
+  conflictPendingState: null,
+  conflictRemoteState: null,
+  conflictRemoteFingerprint: null,
+  lastRemoteCheckAt: 0,
+  remoteCheckInFlight: false,
+  deferredRefresh: false,
 };
 
 let rankSession: RankSession | null = null;
@@ -273,19 +305,225 @@ async function getValidAccessTokenSilently(): Promise<string | null> {
   return null;
 }
 
+function clearConflictState(): void {
+  cloud.conflictPendingState = null;
+  cloud.conflictRemoteState = null;
+  cloud.conflictRemoteFingerprint = null;
+}
+
+function broadcastTabSync(
+  syncedToCloud: boolean,
+  fingerprint: string,
+  revision = '',
+  snapshotState: VeliState = state,
+): void {
+  try {
+    const msg: TabSyncMessage = {
+      tabId: TAB_ID,
+      sheetId: cloud.sheet?.id ?? null,
+      fingerprint,
+      revision: revision || cloud.sheet?.revision || '',
+      syncedToCloud,
+      updatedAt: Date.now(),
+      state: snapshotState,
+    };
+    window.localStorage.setItem(TAB_SYNC_KEY, JSON.stringify(msg));
+  } catch {
+    // ignore quota / private browsing errors
+  }
+}
+
+function applyIncomingState(
+  nextState: VeliState,
+  options: {
+    syncedFingerprint?: string | null;
+    revision?: string;
+    toast?: string;
+  } = {},
+): void {
+  state = normalizeState(nextState);
+  ui.lineupSelectedIds = ui.lineupSelectedIds.filter((id) => Boolean(state.players[id]));
+  ui.currentDuel = null;
+  saveLocalState(state);
+
+  if (options.syncedFingerprint !== undefined) {
+    cloud.lastSyncedFingerprint = options.syncedFingerprint;
+  }
+  if (options.revision && cloud.sheet) {
+    cloud.sheet.revision = options.revision;
+  }
+
+  renderAll();
+  if (options.toast) {
+    showToast(options.toast);
+  }
+}
+
+function handleStorageSyncEvent(e: StorageEvent): void {
+  if (e.key !== TAB_SYNC_KEY || !e.newValue) return;
+  let msg: TabSyncMessage | null = null;
+  try {
+    msg = JSON.parse(e.newValue) as TabSyncMessage;
+  } catch {
+    return;
+  }
+  if (!msg || msg.tabId === TAB_ID || !msg.state) return;
+
+  const currentSheetId = cloud.sheet?.id ?? null;
+  if ((msg.sheetId ?? null) !== currentSheetId) return;
+
+  // Never interrupt an active save, connect, or unresolved conflict banner
+  if (cloud.status === 'saving' || cloud.status === 'connecting' || cloud.status === 'conflict') {
+    return;
+  }
+
+  // If the user is mid-ranking in the modal, defer adopting until they cancel or save
+  if (rankSession) {
+    cloud.deferredRefresh = true;
+    return;
+  }
+
+  const localFp = computeStateFingerprint(state);
+
+  // If sibling tab finished saving to Google Sheets, update our baseline fingerprint/revision
+  if (msg.syncedToCloud && cloud.sheet) {
+    if (msg.revision) cloud.sheet.revision = msg.revision;
+    if (msg.fingerprint === localFp) {
+      cloud.lastSyncedFingerprint = msg.fingerprint;
+      return;
+    }
+  }
+
+  if (msg.fingerprint !== localFp) {
+    applyIncomingState(msg.state, {
+      syncedFingerprint: msg.syncedToCloud ? msg.fingerprint : undefined,
+      revision: msg.revision,
+      toast: 'Synced update from another tab',
+    });
+  }
+}
+
+function isSyncBusyOrConflicted(): boolean {
+  return (
+    cloud.status === 'saving' ||
+    cloud.status === 'connecting' ||
+    cloud.status === 'conflict' ||
+    cloud.status === 'expired'
+  );
+}
+
+async function checkForRemoteUpdates(forceCheck = false): Promise<void> {
+  if (!cloud.sheet) return;
+  if (cloud.remoteCheckInFlight) return;
+  if (isSyncBusyOrConflicted()) {
+    return;
+  }
+  if (rankSession) {
+    cloud.deferredRefresh = true;
+    return;
+  }
+
+  const now = Date.now();
+  if (!forceCheck && now - cloud.lastRemoteCheckAt < REMOTE_CHECK_MIN_INTERVAL_MS) {
+    return;
+  }
+
+  cloud.remoteCheckInFlight = true;
+  cloud.lastRemoteCheckAt = now;
+  const sheetId = cloud.sheet.id;
+
+  try {
+    const token = await getValidAccessTokenSilently();
+    if (!token || cloud.sheet?.id !== sheetId) return;
+
+    const meta = await getSheetMetadata(token, sheetId);
+    if (!cloud.sheet || cloud.sheet.id !== sheetId) return;
+    if (isSyncBusyOrConflicted()) return;
+
+    const metaChanged = meta.name !== cloud.sheet.name || meta.canEdit !== cloud.sheet.canEdit;
+    const prevRevision = cloud.sheet.revision || '';
+    const revisionChanged = Boolean(meta.revision && prevRevision && meta.revision !== prevRevision) || !prevRevision;
+
+    cloud.sheet.name = meta.name;
+    cloud.sheet.canEdit = meta.canEdit;
+    if (metaChanged) {
+      saveSheetMeta(cloud.sheet.id, cloud.sheet.name);
+      cloud.status = meta.canEdit ? 'synced' : 'readonly';
+    }
+
+    if (revisionChanged || forceCheck) {
+      const remote = await readSheetState(token, sheetId);
+      // Re-check state guards after awaiting network
+      if (!cloud.sheet || cloud.sheet.id !== sheetId) return;
+      if (isSyncBusyOrConflicted()) return;
+      if (rankSession) {
+        cloud.deferredRefresh = true;
+        return;
+      }
+
+      cloud.sheet.revision = meta.revision || cloud.sheet.revision;
+      const localFp = computeStateFingerprint(state);
+
+      if (remote.fingerprint !== localFp) {
+        applyIncomingState(remote.state, {
+          syncedFingerprint: remote.fingerprint,
+          revision: cloud.sheet.revision,
+          toast: 'Synced latest changes from Google Sheet',
+        });
+        broadcastTabSync(true, remote.fingerprint, cloud.sheet.revision);
+        return;
+      }
+
+      cloud.lastSyncedFingerprint = remote.fingerprint;
+    }
+
+    if (metaChanged) {
+      renderAll();
+    }
+  } catch (err: unknown) {
+    if (err instanceof GoogleApiError && err.status === 401) {
+      cloud.accessToken = null;
+      cloud.tokenExpiresAt = 0;
+      cloud.status = 'expired';
+      renderSyncBar();
+    }
+    // Other transient network errors on background focus check are ignored quietly
+  } finally {
+    cloud.remoteCheckInFlight = false;
+  }
+}
+
 function persistState(): void {
   saveLocalState(state);
 
-  if (!cloud.sheet || !cloud.sheet.canEdit) return;
+  const snapshot: VeliState = JSON.parse(JSON.stringify(state));
+  const snapshotFp = computeStateFingerprint(snapshot);
+
+  if (!cloud.sheet || !cloud.sheet.canEdit) {
+    broadcastTabSync(false, snapshotFp, '', snapshot);
+    return;
+  }
+
+  // Do not overwrite the Sheet while a conflict is waiting for user resolution
+  if (cloud.status === 'conflict') {
+    cloud.conflictPendingState = snapshot;
+    renderSyncBar();
+    return;
+  }
 
   const sheetId = cloud.sheet.id;
-  const snapshot: VeliState = JSON.parse(JSON.stringify(state));
+  broadcastTabSync(false, snapshotFp, cloud.sheet.revision || '', snapshot);
 
   cloud.status = 'saving';
   renderSyncBar();
 
   cloud.saveQueue = cloud.saveQueue
     .then(async () => {
+      if (!cloud.sheet || cloud.sheet.id !== sheetId) return;
+      if (cloud.status === 'conflict') {
+        cloud.conflictPendingState = snapshot;
+        return;
+      }
       const token = await getValidAccessTokenSilently();
       if (!token) {
         cloud.status = 'expired';
@@ -293,14 +531,29 @@ function persistState(): void {
         renderSyncBar();
         return;
       }
-      await saveToSheet(token, sheetId, snapshot);
+      const saved = await saveToSheet(token, sheetId, snapshot, {
+        expectedFingerprint: cloud.lastSyncedFingerprint,
+      });
       if (cloud.sheet?.id === sheetId) {
+        cloud.lastSyncedFingerprint = saved.fingerprint;
+        if (saved.revision) cloud.sheet.revision = saved.revision;
         cloud.status = 'synced';
         cloud.statusMessage = '';
         renderSyncBar();
+        broadcastTabSync(true, saved.fingerprint, saved.revision || cloud.sheet.revision || '', snapshot);
       }
     })
     .catch((err: unknown) => {
+      if (err instanceof SheetConflictError) {
+        cloud.status = 'conflict';
+        cloud.conflictPendingState = snapshot;
+        cloud.conflictRemoteState = err.remoteState;
+        cloud.conflictRemoteFingerprint = err.remoteFingerprint;
+        cloud.statusMessage = 'Sheet updated elsewhere — reload latest or overwrite anyway.';
+        renderSyncBar();
+        showToast('Sheet updated elsewhere — save paused to prevent overwriting');
+        return;
+      }
       if (err instanceof GoogleApiError && err.status === 401) {
         cloud.accessToken = null;
         cloud.tokenExpiresAt = 0;
@@ -313,6 +566,65 @@ function persistState(): void {
       renderSyncBar();
       showToast(cloud.statusMessage);
     });
+}
+
+async function handleResolveConflictLoadRemote(): Promise<void> {
+  if (!cloud.sheet) return;
+  if (cloud.conflictRemoteState && cloud.conflictRemoteFingerprint !== null) {
+    const remoteState = cloud.conflictRemoteState;
+    const remoteFp = cloud.conflictRemoteFingerprint;
+    clearConflictState();
+    cloud.status = cloud.sheet.canEdit ? 'synced' : 'readonly';
+    cloud.statusMessage = '';
+    applyIncomingState(remoteState, {
+      syncedFingerprint: remoteFp,
+      toast: 'Loaded latest version from Google Sheet',
+    });
+    broadcastTabSync(true, remoteFp, cloud.sheet.revision || '');
+    // Refresh Drive revision metadata in background
+    void checkForRemoteUpdates(true);
+    return;
+  }
+  await handleRefreshFromSheet();
+}
+
+async function handleResolveConflictForceSave(): Promise<void> {
+  if (!cloud.sheet || !cloud.sheet.canEdit) return;
+  const sheetId = cloud.sheet.id;
+  const snapshot: VeliState = cloud.conflictPendingState
+    ? JSON.parse(JSON.stringify(cloud.conflictPendingState))
+    : JSON.parse(JSON.stringify(state));
+
+  clearConflictState();
+  cloud.status = 'saving';
+  cloud.statusMessage = '';
+  renderSyncBar();
+
+  try {
+    const token = await ensureSignedIn();
+    const saved = await saveToSheet(token, sheetId, snapshot, { force: true });
+    if (cloud.sheet?.id === sheetId) {
+      cloud.lastSyncedFingerprint = saved.fingerprint;
+      if (saved.revision) cloud.sheet.revision = saved.revision;
+      cloud.status = 'synced';
+      cloud.statusMessage = '';
+      renderSyncBar();
+      broadcastTabSync(true, saved.fingerprint, saved.revision || cloud.sheet.revision || '', snapshot);
+      showToast('Saved your version to Google Sheet');
+    }
+  } catch (err: unknown) {
+    if (err instanceof GoogleApiError && err.status === 401) {
+      cloud.accessToken = null;
+      cloud.tokenExpiresAt = 0;
+      cloud.status = 'expired';
+      cloud.statusMessage = 'Google session expired — sign in again to save.';
+    } else {
+      cloud.status = 'error';
+      cloud.statusMessage = err instanceof Error ? err.message : 'Failed to save to Google Sheet';
+    }
+    renderSyncBar();
+    showToast(cloud.statusMessage);
+  }
 }
 
 /* ============================================================
@@ -352,15 +664,20 @@ async function ensureSignedIn(prompt: '' | 'consent' | 'select_account' = ''): P
 
 async function connectSheetById(sheetId: string, silentIfUnauthorized = false): Promise<boolean> {
   const token = await ensureSignedIn();
+  clearConflictState();
   cloud.status = 'connecting';
   renderSyncBar();
 
   try {
-    const { sheet, state: remoteState } = await loadFromSheet(token, sheetId);
+    const { sheet, state: remoteState, fingerprint } = await loadFromSheet(token, sheetId);
     cloud.sheet = sheet;
+    cloud.lastSyncedFingerprint = fingerprint;
+    cloud.lastRemoteCheckAt = Date.now();
+    cloud.deferredRefresh = false;
     cloud.pendingUrlSheetId = null;
     cloud.needsPickerForUrlSheet = false;
     state = remoteState;
+    ui.lineupSelectedIds = ui.lineupSelectedIds.filter((id) => Boolean(state.players[id]));
     saveLocalState(state);
     saveSheetMeta(sheet.id, sheet.name);
     setUrlSheetParam(sheet.id);
@@ -418,13 +735,16 @@ async function handleCreateNewSheet(): Promise<void> {
     const token = await ensureSignedIn();
     const hasLocalPlayers = Object.keys(state.players).length > 0 && !cloud.sheet;
     const initial = hasLocalPlayers ? state : createEmptyState();
+    clearConflictState();
     cloud.status = 'saving';
     renderSyncBar();
 
     const titleInput = document.getElementById('new-sheet-title') as HTMLInputElement | null;
     const title = titleInput?.value.trim() || 'Veli Volleyball Rankings';
-    const sheet = await createVeliSheet(token, title, initial);
+    const { sheet, fingerprint } = await createVeliSheet(token, title, initial);
     cloud.sheet = sheet;
+    cloud.lastSyncedFingerprint = fingerprint;
+    cloud.lastRemoteCheckAt = Date.now();
     cloud.pendingUrlSheetId = null;
     cloud.needsPickerForUrlSheet = false;
     state = initial;
@@ -468,10 +788,13 @@ function handleDisconnectSheet(): void {
     void logoutViaWorker(cfg.authWorkerUrl, cloud.workerSession);
   }
   signOutGoogle(cloud.accessToken);
+  clearConflictState();
   cloud.accessToken = null;
   cloud.tokenExpiresAt = 0;
   cloud.workerSession = '';
   cloud.sheet = null;
+  cloud.lastSyncedFingerprint = null;
+  cloud.deferredRefresh = false;
   cloud.status = 'local';
   cloud.statusMessage = '';
   cloud.pendingUrlSheetId = null;
@@ -698,6 +1021,8 @@ function renderSyncBar(): void {
     label.textContent = 'Saving…';
   } else if (cloud.status === 'connecting') {
     label.textContent = 'Connecting…';
+  } else if (cloud.status === 'conflict') {
+    label.textContent = 'Conflict';
   } else if (cloud.status === 'expired') {
     label.textContent = 'Reconnect';
   } else if (cloud.status === 'error') {
@@ -719,6 +1044,26 @@ function renderCloudBanner(): void {
 
   const savedMeta = getSavedSheetMeta();
   const cfg = getGoogleConfig();
+
+  if (cloud.status === 'conflict' && cloud.sheet) {
+    banner.className = 'banner banner-warning';
+    banner.innerHTML = `
+      <div class="banner-text">
+        <strong>Sheet updated elsewhere.</strong> Your latest edit wasn't saved to avoid overwriting newer changes in "${esc(cloud.sheet.name)}".
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button id="banner-conflict-load" type="button" class="btn btn-primary btn-sm">Load Latest Sheet</button>
+        <button id="banner-conflict-overwrite" type="button" class="btn btn-danger btn-sm">Overwrite Anyway</button>
+      </div>
+    `;
+    banner.querySelector('#banner-conflict-load')?.addEventListener('click', () => {
+      void handleResolveConflictLoadRemote();
+    });
+    banner.querySelector('#banner-conflict-overwrite')?.addEventListener('click', () => {
+      void handleResolveConflictForceSave();
+    });
+    return;
+  }
 
   if (cloud.status === 'expired' && cloud.sheet) {
     banner.className = 'banner';
@@ -1037,6 +1382,17 @@ function openRankModal(existingPlayerId: string | null): void {
 function closeRankModal(): void {
   rankSession = null;
   document.getElementById('modal-rank')!.classList.add('hidden');
+  if (cloud.deferredRefresh) {
+    cloud.deferredRefresh = false;
+    if (cloud.sheet) {
+      void checkForRemoteUpdates(true);
+    } else {
+      const latest = loadLocalState();
+      if (computeStateFingerprint(latest) !== computeStateFingerprint(state)) {
+        applyIncomingState(latest, { toast: 'Synced update from another tab' });
+      }
+    }
+  }
 }
 
 function selectSlotTier(dim: DimensionKey, tierKey: TierKey): void {
@@ -1356,6 +1712,7 @@ function commitRankSession(): void {
     );
   }
 
+  cloud.deferredRefresh = false;
   persistState();
   closeRankModal();
   renderAll();
@@ -2241,6 +2598,19 @@ function wireGlobalEvents(): void {
         resolveDuel(rightId, leftId, dim);
       }
     }
+  });
+
+  // Cross-tab instant sync (same browser)
+  window.addEventListener('storage', handleStorageSyncEvent);
+
+  // Auto-refresh from Google Sheet when returning to this tab/window
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      void checkForRemoteUpdates();
+    }
+  });
+  window.addEventListener('focus', () => {
+    void checkForRemoteUpdates();
   });
 }
 
