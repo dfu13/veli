@@ -143,14 +143,16 @@ function evaluatePermutation(
   let serveAdjWeakCount = 0;
 
   for (let r = 0; r < n; r++) {
-    // Clockwise zones: Z1 (BR/Server), Z2 (FR), Z3 (FM), Z4 (FL), Z5 (BL), Z6 (BM), [Bench for 7]
+    // Clockwise rotation:
+    // 6 players: Z4 -> Z3 -> Z2 -> Z1 (Serve) -> Z6 -> Z5 -> Z4
+    // 7 players: Z4 -> Z3 -> Z2 -> Bench -> Z1 (Serve) -> Z6 -> Z5 -> Z4 (sub in on serve)
     const z1 = slots[(r + 0) % n];
-    const z2 = slots[(r + 1) % n];
-    const z3 = slots[(r + 2) % n];
-    const z4 = slots[(r + 3) % n];
-    const z5 = slots[(r + 4) % n];
-    const z6 = slots[(r + 5) % n];
-    const bench = n === 7 ? slots[(r + 6) % n] : null;
+    const bench = n === 7 ? slots[(r + 1) % n] : null;
+    const z2 = slots[(r + (n === 7 ? 2 : 1)) % n];
+    const z3 = slots[(r + (n === 7 ? 3 : 2)) % n];
+    const z4 = slots[(r + (n === 7 ? 4 : 3)) % n];
+    const z5 = slots[(r + (n === 7 ? 5 : 4)) % n];
+    const z6 = slots[(r + (n === 7 ? 6 : 5)) % n];
 
     const frontRow: [CourtSlot, CourtSlot, CourtSlot] = [z4, z3, z2];
     const backRow: [CourtSlot, CourtSlot, CourtSlot] = [z5, z6, z1];

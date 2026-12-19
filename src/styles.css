@@ -1117,7 +1117,7 @@ button:disabled {
   font-size: 12px;
 }
 
-/* Rotation Breakdown Table */
+/* Rotation Formation Breakdown */
 .rot-details {
   border-top: 1px solid var(--border-subtle);
   padding-top: 10px;
@@ -1135,44 +1135,73 @@ button:disabled {
   color: var(--text);
 }
 
-.rot-table-wrap {
+.rot-cards-list {
   margin-top: 10px;
-  overflow-x: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
-.rot-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 11.5px;
+.rot-card {
+  padding: 10px;
+  border-radius: 11px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.rot-table th {
-  text-align: left;
-  font-size: 10.5px;
+.rot-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rot-scores {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.court-mini {
+  background: var(--surface);
+}
+
+.court-mini .court-cell {
+  padding: 7px 5px;
+  gap: 2px;
+}
+
+.court-mini .court-player {
+  font-size: 12px;
+}
+
+.cell-note {
+  font-size: 10px;
   font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  color: var(--primary);
+  line-height: 1.1;
+}
+
+.rot-meta-lines {
+  font-size: 11.5px;
   color: var(--text-muted);
-  padding: 6px 6px;
-  border-bottom: 1px solid var(--border);
-  white-space: nowrap;
+  line-height: 1.45;
 }
 
-.rot-table td {
-  padding: 6px 6px;
-  border-bottom: 1px solid var(--border-subtle);
-  vertical-align: top;
-}
-
-.rot-table tr:last-child td {
-  border-bottom: 0;
+.rot-meta-lines strong {
+  color: var(--text);
 }
 
 .rot-phase {
   display: inline-block;
-  padding: 1px 6px;
-  border-radius: 5px;
-  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
 }
@@ -1184,6 +1213,12 @@ button:disabled {
 
 .rot-phase-srv {
   color: var(--text-muted);
-  background: var(--surface-subtle);
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.rot-phase-hit {
+  color: var(--dim-hitting);
+  background: var(--dim-hitting-bg);
 }
 

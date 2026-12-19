@@ -1540,12 +1540,13 @@ function firstName(fullName: string): string {
   return fullName.trim().split(/\s+/)[0] || fullName;
 }
 
-function renderCourtCell(slot: CourtSlot, zoneLabel: string): string {
+function renderCourtCell(slot: CourtSlot, zoneLabel: string, note = ''): string {
   return `
     <div class="court-cell">
       <span class="court-zone">${esc(zoneLabel)}</span>
       <span class="role-tag ${roleTagClass(slot.role)}">${esc(roleLabel(slot.role))}</span>
       <span class="court-player truncate" title="${esc(slot.player.name)}">${esc(firstName(slot.player.name))}</span>
+      ${note ? `<span class="cell-note">${esc(note)}</span>` : ''}
     </div>
   `;
 }
@@ -1560,11 +1561,11 @@ function renderRecommendationCard(
   const n = rec.slots.length;
   const totalSubRots = n * 2;
 
-  // Rotated serving order starting from Zone 1 (Server)
+  // Rotated order starting from Zone 1 (Server); for 7 players index 1 is Bench (subbing in next on serve)
   const rotatedOrder = Array.from({ length: n }, (_, i) => rec.slots[(rec.startOffset + i) % n]);
   const orderText = rotatedOrder
     .map((s, idx) => {
-      const prefix = idx === 0 ? 'Serve: ' : idx === 6 ? 'Bench: ' : '';
+      const prefix = idx === 0 ? 'Serve: ' : n === 7 && idx === 1 ? 'Bench: ' : '';
       return `${prefix}${firstName(s.player.name)} (${roleLabel(s.role)})`;
     })
     .join(' → ');
@@ -1574,37 +1575,75 @@ function renderRecommendationCard(
       ? `<span class="dim-badge tier-good-bg tier-good-text">Weak receivers separated</span>`
       : `<span class="dim-badge tier-okay-bg tier-okay-text">${rec.receiveAdjWeakCount} rot with adjacent weak receivers</span>`;
 
-  const rotRowsHtml = rec.rotations
-    .map((rot) => {
-      const recNames = rot.receivers
-        .map((s) => {
-          const mark = rot.pulledBack && rot.pulledBack.player.id === s.player.id ? '↓' : '';
-          return `${esc(firstName(s.player.name))}${mark}`;
-        })
-        .join(' · ');
+  // Group paired Receive + Serve sub-rotations into N visual formation cards
+  const rotCardsHtml: string[] = [];
+  for (let i = 0; i < rec.rotations.length; i += 2) {
+    const recRot = rec.rotations[i];
+    const srvRot = rec.rotations[i + 1];
+    const setterId = recRot.activeSetter?.player.id ?? null;
+    const pulledId = recRot.pulledBack?.player.id ?? null;
+    const setterInBack = setterId !== null && recRot.backRow.some((s) => s.player.id === setterId);
 
-      const hitNames = rot.attackers.length
-        ? rot.attackers.map((s) => esc(firstName(s.player.name))).join(', ')
-        : '—';
-      const setterNote = rot.activeSetter ? `× ${esc(firstName(rot.activeSetter.player.name))}` : 'no setter';
+    const cellNote = (slot: CourtSlot, isFront: boolean): string => {
+      if (pulledId && slot.player.id === pulledId) return '↓ Rec';
+      if (setterId && slot.player.id === setterId) {
+        if (!isFront && setterInBack) return 'Hidden (Rec)';
+        return 'Sets';
+      }
+      return '';
+    };
 
-      const phaseCls = rot.phase === 'Receive' ? 'rot-phase-rec' : 'rot-phase-srv';
-      const phaseShort = rot.phase === 'Receive' ? 'Rec' : 'Srv';
-      const adjFlag = rot.hasAdjacentWeakReceivers && rot.phase === 'Receive' ? ' ⚠' : '';
+    const recLineNames = recRot.receivers
+      .map((s) => `${esc(firstName(s.player.name))}${pulledId === s.player.id ? '↓' : ''}`)
+      .join(' · ');
+    const srvLineNames = srvRot.receivers.map((s) => esc(firstName(s.player.name))).join(' · ');
+    const setterLabel = recRot.activeSetter ? `× ${esc(firstName(recRot.activeSetter.player.name))}` : 'no setter';
+    const adjFlag = recRot.hasAdjacentWeakReceivers ? ' ⚠' : '';
 
-      return `
-        <tr>
-          <td class="tabular" style="white-space:nowrap;">
-            <strong>R${rot.rotationNumber}</strong> <span class="rot-phase ${phaseCls}">${phaseShort}</span>
-          </td>
-          <td>${recNames}${adjFlag}</td>
-          <td>${hitNames} <span class="helper-text">${setterNote}</span></td>
-          <td class="tabular" style="font-weight:700;">${rot.passingScore.toFixed(1)}</td>
-          <td class="tabular" style="font-weight:700;">${rot.hittingScore.toFixed(1)}</td>
-        </tr>
-      `;
-    })
-    .join('');
+    rotCardsHtml.push(`
+      <div class="rot-card">
+        <div class="rot-card-head">
+          <strong style="font-size:13px;">Rotation ${recRot.rotationNumber}</strong>
+          <div class="rot-scores tabular">
+            <span class="rot-phase rot-phase-rec">Rec ${recRot.passingScore.toFixed(1)}${adjFlag}</span>
+            <span class="rot-phase rot-phase-srv">Srv ${srvRot.passingScore.toFixed(1)}</span>
+            <span class="rot-phase rot-phase-hit">Hit ${recRot.hittingScore.toFixed(1)}</span>
+          </div>
+        </div>
+
+        <div class="court-box court-mini">
+          <div class="court-row">
+            ${renderCourtCell(recRot.frontRow[0], 'FL · Z4', cellNote(recRot.frontRow[0], true))}
+            ${renderCourtCell(recRot.frontRow[1], 'FM · Z3', cellNote(recRot.frontRow[1], true))}
+            ${renderCourtCell(recRot.frontRow[2], 'FR · Z2', cellNote(recRot.frontRow[2], true))}
+          </div>
+          <div class="court-row">
+            ${renderCourtCell(recRot.backRow[0], 'BL · Z5', cellNote(recRot.backRow[0], false))}
+            ${renderCourtCell(recRot.backRow[1], 'BM · Z6', cellNote(recRot.backRow[1], false))}
+            ${renderCourtCell(recRot.backRow[2], 'Serve · Z1', cellNote(recRot.backRow[2], false))}
+          </div>
+          ${
+            recRot.bench
+              ? `
+            <div class="court-bench">
+              <span class="helper-text">Bench (next serve)</span>
+              <span style="display:inline-flex;align-items:center;gap:5px;font-weight:700;">
+                <span class="role-tag ${roleTagClass(recRot.bench.role)}">${esc(roleLabel(recRot.bench.role))}</span>
+                <span>${esc(firstName(recRot.bench.player.name))}</span>
+              </span>
+            </div>
+          `
+              : ''
+          }
+        </div>
+
+        <div class="rot-meta-lines">
+          <div><strong>Receive:</strong> ${recLineNames} · <strong>Serve:</strong> ${srvLineNames}</div>
+          <div><strong>Hitters:</strong> ${recRot.attackers.map((s) => esc(firstName(s.player.name))).join(', ') || '—'} <span class="helper-text">${setterLabel}</span></div>
+        </div>
+      </div>
+    `);
+  }
 
   return `
     <div class="card card-pad-lg stack-md">
@@ -1643,7 +1682,7 @@ function renderRecommendationCard(
           rec.startingBench
             ? `
           <div class="court-bench">
-            <span class="helper-text">Starting Bench (subs into Z6)</span>
+            <span class="helper-text">Starting Bench (subs in on serve)</span>
             <span style="display:inline-flex;align-items:center;gap:6px;font-weight:700;">
               <span class="role-tag ${roleTagClass(rec.startingBench.role)}">${esc(roleLabel(rec.startingBench.role))}</span>
               <span>${esc(rec.startingBench.player.name)}</span>
@@ -1659,20 +1698,9 @@ function renderRecommendationCard(
       </div>
 
       <details class="rot-details">
-        <summary>View all ${totalSubRots} serve &amp; receive rotations (weakest last)</summary>
-        <div class="rot-table-wrap">
-          <table class="rot-table">
-            <thead>
-              <tr>
-                <th>Rot</th>
-                <th>Back Line (↓ pulled back)</th>
-                <th>Front Hitters</th>
-                <th>Pass</th>
-                <th>Hit</th>
-              </tr>
-            </thead>
-            <tbody>${rotRowsHtml}</tbody>
-          </table>
+        <summary>View all ${n} rotations &amp; formations (weakest last)</summary>
+        <div class="rot-cards-list">
+          ${rotCardsHtml.join('')}
         </div>
       </details>
     </div>
