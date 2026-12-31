@@ -28,17 +28,40 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 function getAllowedOrigins(env: Env): string[] {
-  const raw = env.ALLOWED_ORIGINS || 'https://veli.davidrayfu.com,http://localhost:5173';
+  const raw = env.ALLOWED_ORIGINS || 'https://*.davidrayfu.com,https://davidrayfu.com,http://localhost:5173';
   return raw
     .split(',')
     .map((s) => s.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 }
 
+function isOriginAllowed(origin: string, allowedPatterns: string[]): boolean {
+  const normalized = origin.replace(/\/+$/, '');
+  if (!normalized) return false;
+  for (const pattern of allowedPatterns) {
+    if (pattern === normalized) return true;
+    const wildcardMatch = pattern.match(/^(https?:\/\/)\*\.(.+)$/);
+    if (wildcardMatch) {
+      const [, scheme, baseDomain] = wildcardMatch;
+      if (normalized.startsWith(scheme)) {
+        const host = normalized.slice(scheme.length);
+        const suffix = `.${baseDomain}`;
+        if (host.endsWith(suffix)) {
+          const sub = host.slice(0, -suffix.length);
+          if (/^[a-z0-9-]+(\.[a-z0-9-]+)*$/i.test(sub)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function corsHeaders(request: Request, env: Env): Record<string, string> {
   const origin = (request.headers.get('Origin') || '').replace(/\/+$/, '');
   const allowed = getAllowedOrigins(env);
-  const matched = allowed.includes(origin) ? origin : allowed[0] || 'https://veli.davidrayfu.com';
+  const matched = isOriginAllowed(origin, allowed) ? origin : 'https://veli.davidrayfu.com';
   return {
     'Access-Control-Allow-Origin': matched,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
@@ -128,8 +151,8 @@ export default {
     // 1. GET /auth/login?origin=https://veli.davidrayfu.com&returnPath=/
     if (url.pathname === '/auth/login' && request.method === 'GET') {
       const allowed = getAllowedOrigins(env);
-      const reqOrigin = (url.searchParams.get('origin') || allowed[0] || '').replace(/\/+$/, '');
-      if (!allowed.includes(reqOrigin)) {
+      const reqOrigin = (url.searchParams.get('origin') || 'https://veli.davidrayfu.com').replace(/\/+$/, '');
+      if (!isOriginAllowed(reqOrigin, allowed)) {
         return jsonResponse({ error: 'Origin not allowed' }, 403, request, env);
       }
 
@@ -228,7 +251,7 @@ export default {
     // 3. POST /auth/refresh { session }
     if (url.pathname === '/auth/refresh' && request.method === 'POST') {
       const origin = (request.headers.get('Origin') || '').replace(/\/+$/, '');
-      if (origin && !getAllowedOrigins(env).includes(origin)) {
+      if (origin && !isOriginAllowed(origin, getAllowedOrigins(env))) {
         return jsonResponse({ error: 'Origin not allowed' }, 403, request, env);
       }
 
